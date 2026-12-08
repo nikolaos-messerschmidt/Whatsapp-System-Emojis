@@ -18,17 +18,6 @@ import java.lang.reflect.Modifier
 import java.util.Properties
 import java.util.concurrent.ConcurrentHashMap
 
-/**
- * Redirects WhatsApp emoji rendering to Android's system emoji font.
- *
- * Update-sicher: Es gibt keine hardcodierten obfuskierten Namen mehr.
- *  - Anker (DexKit):  Single-Emoji-View = Klasse mit den unobfuskierten Methoden
- *                     setImageView(BitmapDrawable) + getAnimatedEmojiFileProvider()
- *  - Per Reflection:  EmojiManager     = Feldtyp der View mit mehreren BitmapDrawable-Methoden
- *                     Animated Provider = Rückgabetyp von getAnimatedEmojiFileProvider()
- *                     ImageView-Feld   = erstes Feld vom Typ ImageView
- *  - Per DexKit:      Inline-Span-Klassen = Aufrufer des EmojiManagers, die ImageSpan.<init> aufrufen
- */
 class Hook : IXposedHookLoadPackage {
 
     private companion object {
@@ -67,8 +56,6 @@ class Hook : IXposedHookLoadPackage {
             XposedBridge.log(t)
         }
     }
-
-    // ---------------------------------------------------------------- Anker finden
 
     private fun resolveAnchors(lp: XC_LoadPackage.LoadPackageParam): Anchors {
         val apk = File(lp.appInfo.sourceDir)
@@ -148,8 +135,6 @@ class Hook : IXposedHookLoadPackage {
         }
         return null
     }
-
-    // ---------------------------------------------------------------- Hooks
 
     private fun hookManager(viewClass: Class<*>) {
         val manager = findManagerClass(viewClass) ?: error("manager not found")
@@ -231,9 +216,6 @@ class Hook : IXposedHookLoadPackage {
         if (count == 0) error("0 provider methods in ${provider.name}")
     }
 
-    // ---------------------------------------------------------------- Learn-Log
-
-    /** Loggt, welche Klassen den Manager aufrufen (einmal pro Kombination). */
     private fun learn(method: String, stack: Array<StackTraceElement>) {
         if (seenCallers.size >= 40) return
         val caller = stack.firstOrNull {
@@ -246,9 +228,6 @@ class Hook : IXposedHookLoadPackage {
         }
     }
 
-    // ---------------------------------------------------------------- Codepoints + Zeichnen
-
-    /** Das Emoji-Objekt hat eine parameterlose Methode, die int[] (Codepoints) liefert. */
     private fun cpMethod(c: Class<*>): Method? = synchronized(cpCache) {
         if (cpCache.containsKey(c)) {
             cpCache[c]
@@ -299,7 +278,6 @@ class Hook : IXposedHookLoadPackage {
         val fm = paint.fontMetrics
         Canvas(bitmap).drawText(text, size / 2f, size / 2f - (fm.ascent + fm.descent) / 2f, paint)
 
-        // transparente Ränder abschneiden
         val pixels = IntArray(size * size)
         bitmap.getPixels(pixels, 0, size, 0, 0, size, size)
         var left = size
@@ -325,7 +303,6 @@ class Hook : IXposedHookLoadPackage {
         val cropped = Bitmap.createBitmap(bitmap, left, top, right - left + 1, bottom - top + 1)
         if (cropped !== bitmap) bitmap.recycle()
 
-        // WhatsApp erwartet quadratische Bounds
         val side = maxOf(cropped.width, cropped.height)
         val square = Bitmap.createBitmap(side, side, Bitmap.Config.ARGB_8888)
         Canvas(square).drawBitmap(
