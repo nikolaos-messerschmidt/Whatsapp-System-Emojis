@@ -1,221 +1,275 @@
 package com.nikomesserschmidt.wasysmoji
 
+import android.content.res.Resources
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Paint
 import android.graphics.Typeface
 import android.graphics.drawable.BitmapDrawable
-import android.content.res.Resources
 import android.widget.ImageView
 import de.robv.android.xposed.IXposedHookLoadPackage
 import de.robv.android.xposed.XC_MethodHook
 import de.robv.android.xposed.XposedBridge
-import de.robv.android.xposed.XposedHelpers
 import de.robv.android.xposed.callbacks.XC_LoadPackage
+import org.luckypray.dexkit.DexKitBridge
+import java.io.File
+import java.lang.reflect.Method
 import java.lang.reflect.Modifier
+import java.util.Properties
+import java.util.concurrent.ConcurrentHashMap
 
-/** Redirects WhatsApp emoji rendering to Android's system emoji font. */
+/**
+ * Redirects WhatsApp emoji rendering to Android's system emoji font.
+ *
+ * Update-sicher: Es gibt keine hardcodierten obfuskierten Namen mehr.
+ *  - Anker (DexKit):  Single-Emoji-View = Klasse mit den unobfuskierten Methoden
+ *                     setImageView(BitmapDrawable) + getAnimatedEmojiFileProvider()
+ *  - Per Reflection:  EmojiManager     = Feldtyp der View mit mehreren BitmapDrawable-Methoden
+ *                     Animated Provider = Rückgabetyp von getAnimatedEmojiFileProvider()
+ *                     ImageView-Feld   = erstes Feld vom Typ ImageView
+ *  - Per DexKit:      Inline-Span-Klassen = Aufrufer des EmojiManagers, die ImageSpan.<init> aufrufen
+ */
 class Hook : IXposedHookLoadPackage {
-    companion object {
-        private const val WA_PACKAGE = "com.whatsapp"
-        private const val EMOJI_MANAGER_CLASS = "X.1Bj"
-        private const val ANIMATED_EMOJI_PROVIDER_CLASS = "X.EyK"
-        private const val SINGLE_EMOJI_VIEW_CLASS = "X.LIv"
+
+    private companion object {
+        const val WA_PACKAGE = "com.whatsapp"
+        const val TAG = "BlobmojiWA: "
+        const val BITMAP_DRAWABLE = "android.graphics.drawable.BitmapDrawable"
+        const val RESOURCES = "android.content.res.Resources"
+        const val IMAGE_SPAN = "android.text.style.ImageSpan"
+
+        fun log(msg: String) = XposedBridge.log(TAG + msg)
     }
+
+    private class Anchors(val view: String, val spans: Set<String>)
+
+    @Volatile private var viewName = ""
+    @Volatile private var managerName = ""
+    @Volatile private var spanNames: Set<String> = emptySet()
+    private val seenCallers = ConcurrentHashMap.newKeySet<String>()
+    private val cpCache = HashMap<Class<*>, Method?>()
 
     override fun handleLoadPackage(lp: XC_LoadPackage.LoadPackageParam) {
         if (lp.packageName != WA_PACKAGE) return
         try {
-            hookEmojiManager(lp.classLoader)
-            hookSingleEmojiView(lp.classLoader)
-            hookAnimatedProvider(lp.classLoader)
-            XposedBridge.log("BlobmojiWA: system emoji hooks installed")
+            val anchors = resolveAnchors(lp)
+            viewName = anchors.view
+            spanNames = anchors.spans
+            val viewClass = lp.classLoader.loadClass(anchors.view)
+            if (anchors.spans.isEmpty()) log("WARNUNG: keine Inline-Span-Klasse gefunden, Chat-Text bleibt evtl. geclippt")
+
+            runCatching { hookManager(viewClass) }.onFailure { log("manager hook failed: $it") }
+            runCatching { hookView(viewClass) }.onFailure { log("view hook failed: $it") }
+            runCatching { hookProvider(viewClass) }.onFailure { log("provider hook failed: $it") }
+            log("hooks installed (view=${anchors.view}, spans=${anchors.spans})")
         } catch (t: Throwable) {
-            XposedBridge.log("BlobmojiWA: hook failed – ${t.message}")
+            log("failed: ${t.message}")
             XposedBridge.log(t)
         }
     }
 
-    private fun hookEmojiManager(classLoader: ClassLoader) {
-        val clazz = XposedHelpers.findClass(EMOJI_MANAGER_CLASS, classLoader)
-        var count = 0
-        for (method in clazz.declaredMethods) {
-            if (!Modifier.isPublic(method.modifiers) || Modifier.isStatic(method.modifiers)) continue
-            if (method.returnType != BitmapDrawable::class.java) continue
-            XposedBridge.hookMethod(method, object : XC_MethodHook() {
-                override fun beforeHookedMethod(param: MethodHookParam) {
-                    if (method.name == "A03" || method.name == "A05") {
-                        val stack = Thread.currentThread().stackTrace
-                        val single = stack.any {
-                            it.className == "X.LIv" || it.className.endsWith("C48094LIv")
+    // ---------------------------------------------------------------- Anker finden
+
+    private fun resolveAnchors(lp: XC_LoadPackage.LoadPackageParam): Anchors {
+        val apk = File(lp.appInfo.sourceDir)
+        val key = "${apk.length()}-${apk.lastModified()}"
+        val cache = File(lp.appInfo.dataDir, "wasysmoji.cache")
+
+        runCatching {
+            if (cache.exists()) {
+                val p = Properties().apply { cache.inputStream().use { load(it) } }
+                if (p.getProperty("key") == key) {
+                    val spans = p.getProperty("spans").split(",").filter { it.isNotEmpty() }.toSet()
+                    log("anchors from cache")
+                    return Anchors(p.getProperty("view"), spans)
+                }
+            }
+        }
+
+        log("scanning dex (cache miss) ...")
+        val t0 = System.currentTimeMillis()
+        System.loadLibrary("dexkit")
+        val anchors = DexKitBridge.create(lp.appInfo.sourceDir).use { bridge ->
+            val viewData = bridge.findClass {
+                matcher {
+                    methods {
+                        add {
+                            name("setImageView")
+                            paramTypes(BITMAP_DRAWABLE)
                         }
-                        if (single) {
-                            XposedBridge.log(
-                                "BlobmojiWA: single ${method.name} args=${describeArgs(param.args)} " +
-                                    "caller=${stack.firstOrNull { it.className.contains("LIv") }}"
-                            )
-                        }
+                        add { name("getAnimatedEmojiFileProvider") }
                     }
-                    // Preserve Unicode in chat text so Android renders it
-                    // directly instead of installing a clipping ImageSpan.
-                    if (method.name == "A05" && isInlineChatStack()) {
+                }
+            }.singleOrNull() ?: error("view anchor broke (setImageView + getAnimatedEmojiFileProvider)")
+
+            val viewClass = lp.classLoader.loadClass(viewData.name)
+            val manager = findManagerClass(viewClass) ?: error("manager anchor broke (no field with BitmapDrawable methods)")
+            val managerData = bridge.getClassData(manager.name) ?: error("manager not in dex: ${manager.name}")
+
+            val spans = managerData.methods
+                .filter {
+                    it.returnTypeName == BITMAP_DRAWABLE &&
+                        it.paramTypeNames.size == 3 &&
+                        it.paramTypeNames.first() == RESOURCES
+                }
+                .flatMap { it.callers }
+                .filter { caller -> caller.invokes.any { it.className == IMAGE_SPAN && it.isConstructor } }
+                .map { it.className }
+                .toSet()
+
+            Anchors(viewData.name, spans)
+        }
+        log("scan done in ${System.currentTimeMillis() - t0} ms: view=${anchors.view} spans=${anchors.spans}")
+
+        if (anchors.spans.isNotEmpty()) {
+            runCatching {
+                val p = Properties().apply {
+                    setProperty("key", key)
+                    setProperty("view", anchors.view)
+                    setProperty("spans", anchors.spans.joinToString(","))
+                }
+                cache.outputStream().use { p.store(it, null) }
+            }
+        }
+        return anchors
+    }
+
+    private fun isManager(c: Class<*>): Boolean = c.methods.count {
+        !Modifier.isStatic(it.modifiers) &&
+            it.returnType == BitmapDrawable::class.java &&
+            it.parameterTypes.firstOrNull() == Resources::class.java
+    } >= 2
+
+    private fun findManagerClass(view: Class<*>): Class<*>? {
+        var c: Class<*>? = view
+        while (c != null && !c.name.startsWith("android.")) {
+            c.declaredFields.firstOrNull { isManager(it.type) }?.let { return it.type }
+            c = c.superclass
+        }
+        return null
+    }
+
+    // ---------------------------------------------------------------- Hooks
+
+    private fun hookManager(viewClass: Class<*>) {
+        val manager = findManagerClass(viewClass) ?: error("manager not found")
+        managerName = manager.name
+        var count = 0
+        for (m in manager.declaredMethods) {
+            if (!Modifier.isPublic(m.modifiers) || Modifier.isStatic(m.modifiers)) continue
+            if (m.returnType != BitmapDrawable::class.java) continue
+            if (m.parameterTypes.firstOrNull() != Resources::class.java) continue
+            val isSpanMethod = m.parameterTypes.size == 3
+            XposedBridge.hookMethod(m, object : XC_MethodHook() {
+                override fun beforeHookedMethod(param: MethodHookParam) {
+                    val stack = Thread.currentThread().stackTrace
+                    learn(m.name, stack)
+                    // Inline-Chattext: Unicode stehen lassen, Android rendert es selbst
+                    if (isSpanMethod && stack.any { it.className in spanNames }) {
                         param.result = null
                         return
                     }
-                    val codePoints = findCodePoints(param.args) ?: return
-                    val resources = param.args.firstOrNull { it is Resources } as? Resources
-                        ?: return
-                    val drawable = makeSystemEmojiDrawable(
-                        resources,
-                        codePoints,
-                        standalone = method.name == "A05" && singleEmojiStack()
-                    )
-                    if (drawable != null) {
-                        param.result = drawable
-                        if (method.name == "A05" && singleEmojiStack()) {
-                            val bitmap = drawable.bitmap
-                            XposedBridge.log(
-                                "BlobmojiWA: single drawable bitmap=${bitmap.width}x${bitmap.height} " +
-                                    "intrinsic=${drawable.intrinsicWidth}x${drawable.intrinsicHeight} " +
-                                    "bounds=${drawable.bounds}"
-                            )
-                        }
-                    }
+                    val res = param.args[0] as? Resources ?: return
+                    val cps = findCodePoints(param.args) ?: return
+                    val standalone = stack.any { it.className == viewName }
+                    makeSystemEmojiDrawable(res, cps, standalone)?.let { param.result = it }
                 }
             })
-            XposedBridge.log("BlobmojiWA: replaced ${method.name}")
+            log("replaced ${m.name}(${m.parameterTypes.size} params)")
             count++
         }
-        XposedBridge.log("BlobmojiWA: replaced $count emoji bitmap methods")
+        if (count == 0) error("0 manager methods replaced in ${manager.name}")
+        log("replaced $count emoji bitmap methods in ${manager.name}")
     }
 
-    private fun hookSingleEmojiView(classLoader: ClassLoader) {
-        val clazz = XposedHelpers.findClass(SINGLE_EMOJI_VIEW_CLASS, classLoader)
-        for (method in clazz.declaredMethods) {
-            if (method.name != "setImageView") continue
-            XposedBridge.hookMethod(method, object : XC_MethodHook() {
+    private fun hookView(viewClass: Class<*>) {
+        val imageField = generateSequence<Class<*>>(viewClass) { it.superclass }
+            .takeWhile { !it.name.startsWith("android.") }
+            .flatMap { it.declaredFields.asSequence() }
+            .firstOrNull { ImageView::class.java.isAssignableFrom(it.type) }
+            ?.apply { isAccessible = true }
+            ?: error("no ImageView field in ${viewClass.name}")
+
+        var count = 0
+        for (m in viewClass.declaredMethods) {
+            if (m.name != "setImageView") continue
+            XposedBridge.hookMethod(m, object : XC_MethodHook() {
                 override fun afterHookedMethod(param: MethodHookParam) {
-                    val image = XposedHelpers.getObjectField(param.thisObject, "A00")
-                    if (image is ImageView) {
-                        image.scaleType = ImageView.ScaleType.CENTER_INSIDE
-                        image.adjustViewBounds = false
-                        val drawable = image.drawable
-                        if (drawable != null) {
-                            drawable.setBounds(0, 0, image.width, image.height)
-                            drawable.invalidateSelf()
-                        }
-                        XposedBridge.log(
-                            "BlobmojiWA: standalone ImageView size=" +
-                                image.width + "x" + image.height +
-                                " drawable=" + drawable?.intrinsicWidth + "x" + drawable?.intrinsicHeight
-                        )
+                    val image = imageField.get(param.thisObject) as? ImageView ?: return
+                    image.scaleType = ImageView.ScaleType.CENTER_INSIDE
+                    image.adjustViewBounds = false
+                    image.drawable?.apply {
+                        setBounds(0, 0, image.width, image.height)
+                        invalidateSelf()
                     }
                 }
             })
-            XposedBridge.log("BlobmojiWA: hooked standalone ${method.name}")
+            count++
         }
+        if (count == 0) error("0 setImageView hooks in ${viewClass.name}")
+        log("hooked $count setImageView in ${viewClass.name}")
     }
 
-    /** Disable WhatsApp's animated emoji assets so the static system glyph is used. */
-    private fun hookAnimatedProvider(classLoader: ClassLoader) {
-        val clazz = XposedHelpers.findClass(ANIMATED_EMOJI_PROVIDER_CLASS, classLoader)
+    /** Animierte Emoji-Assets abschalten, damit der statische System-Glyph genutzt wird. */
+    private fun hookProvider(viewClass: Class<*>) {
+        val provider = viewClass.declaredMethods
+            .firstOrNull { it.name == "getAnimatedEmojiFileProvider" }?.returnType
+            ?: error("getAnimatedEmojiFileProvider not found")
         var count = 0
-        for (method in clazz.declaredMethods) {
-            if (method.name != "A01" && method.name != "A02") continue
-            if (Modifier.isStatic(method.modifiers)) continue
-            XposedBridge.hookMethod(method, object : XC_MethodHook() {
+        for (m in provider.declaredMethods) {
+            if (Modifier.isStatic(m.modifiers)) continue
+            if (m.parameterTypes.size != 1 || m.parameterTypes[0] != String::class.java) continue
+            if (m.returnType.isPrimitive) continue
+            XposedBridge.hookMethod(m, object : XC_MethodHook() {
                 override fun beforeHookedMethod(param: MethodHookParam) {
                     param.result = null
                 }
             })
-            XposedBridge.log("BlobmojiWA: disabled animated emoji ${method.name}")
+            log("disabled animated ${provider.name}.${m.name}")
             count++
         }
-        XposedBridge.log("BlobmojiWA: disabled $count animated emoji provider methods")
+        if (count == 0) error("0 provider methods in ${provider.name}")
     }
 
-    private fun isInlineChatStack(): Boolean {
-        return Thread.currentThread().stackTrace.any {
-            it.className == "X.1g7" ||
-                it.className.endsWith("AbstractC34851g7")
+    // ---------------------------------------------------------------- Learn-Log
+
+    /** Loggt, welche Klassen den Manager aufrufen (einmal pro Kombination). */
+    private fun learn(method: String, stack: Array<StackTraceElement>) {
+        if (seenCallers.size >= 40) return
+        val caller = stack.firstOrNull {
+            val n = it.className
+            n != managerName && !n.startsWith("java.") && !n.startsWith("dalvik.") &&
+                !n.startsWith("de.robv") && !n.startsWith("LSPHooker") && !n.startsWith("org.lsposed") && !n.startsWith("com.nikomesserschmidt")
+        } ?: return
+        if (seenCallers.add("$method<-${caller.className}")) {
+            log("caller $method <- ${caller.className}.${caller.methodName}")
         }
     }
 
-    private fun singleEmojiStack(): Boolean {
-        return Thread.currentThread().stackTrace.any {
-            it.className == "X.LIv" || it.className.endsWith("C48094LIv")
+    // ---------------------------------------------------------------- Codepoints + Zeichnen
+
+    /** Das Emoji-Objekt hat eine parameterlose Methode, die int[] (Codepoints) liefert. */
+    private fun cpMethod(c: Class<*>): Method? = synchronized(cpCache) {
+        if (cpCache.containsKey(c)) {
+            cpCache[c]
+        } else {
+            val m = (c.methods + c.declaredMethods).firstOrNull {
+                it.parameterTypes.isEmpty() && !Modifier.isStatic(it.modifiers) &&
+                    it.returnType == IntArray::class.java
+            }?.also { it.isAccessible = true }
+            if (m != null) log("codepoints via ${c.name}.${m.name}()")
+            cpCache[c] = m
+            m
         }
     }
 
-    private fun describeArgs(args: Array<out Any?>): String {
-        return args.joinToString(prefix = "[", postfix = "]") { arg ->
-            when (arg) {
-                null -> "null"
-                is Resources -> "Resources"
-                is Long -> "Long($arg)"
-                is Boolean -> "Boolean($arg)"
-                is Number -> "${arg.javaClass.simpleName}($arg)"
-                else -> {
-                    val details = StringBuilder(arg.javaClass.name)
-                    try {
-                        val value = XposedHelpers.callMethod(arg, "A01")
-                        if (value is IntArray) {
-                            details.append(" cp=")
-                                .append(value.joinToString(",", prefix = "[", postfix = "]"))
-                        }
-                    } catch (_: Throwable) {
-                    }
-                    details.toString()
-                }
-            }
-        }
-    }
-
-    private fun findCodePoints(args: Array<out Any?>): IntArray? {
+    private fun findCodePoints(args: Array<Any?>): IntArray? {
         for (arg in args) {
             if (arg == null || arg is Resources || arg is Number || arg is Boolean) continue
-            try {
-                // A02 is the full message and A00 is the current UTF-16
-                // offset. Extract only the current emoji sequence.
-                val original = XposedHelpers.getObjectField(arg, "A02")
-                val start = XposedHelpers.getIntField(arg, "A00")
-                if (original is CharSequence && start >= 0 && start < original.length) {
-                    val key = args.filterIsInstance<Long>().firstOrNull()
-                    // The low nibble stores the sequence length in code points;
-                    // variation selector 16 does not count as another glyph.
-                    var length = Character.charCount(Character.codePointAt(original, start))
-                    if (key != null) {
-                        val count = (key and 15L).toInt()
-                        var seen = 0
-                        var pos = start
-                        while (seen < count && pos < original.length) {
-                            val cp = Character.codePointAt(original, pos)
-                            pos += Character.charCount(cp)
-                            if (cp != 0xFE0F) seen++
-                        }
-                        if (pos < original.length && Character.codePointAt(original, pos) == 0xFE0F) {
-                            pos += Character.charCount(0xFE0F)
-                        }
-                        length = (pos - start).coerceAtLeast(length)
-                    }
-                    val end = (start + length).coerceAtMost(original.length)
-                    return original.subSequence(start, end).toString()
-                        .codePoints()
-                        .toArray()
-                        .filterNot { it in 0xD800..0xDFFF }
-                        .toIntArray()
-                }
-            } catch (_: Throwable) {
-                // Try the next argument.
-            }
-            try {
-                val value = XposedHelpers.callMethod(arg, "A01")
-                if (value is IntArray && value.isNotEmpty()) {
-                    return value.filterNot { it in 0xD800..0xDFFF }.toIntArray()
-                }
-            } catch (_: Throwable) {
-                // Try the next argument.
-            }
+            val m = cpMethod(arg.javaClass) ?: continue
+            val value = runCatching { m.invoke(arg) as? IntArray }.getOrNull() ?: continue
+            val clean = value.filter { it !in 0xD800..0xDFFF }.toIntArray()
+            if (clean.isNotEmpty()) return clean
         }
         return null
     }
@@ -223,39 +277,29 @@ class Hook : IXposedHookLoadPackage {
     private fun makeSystemEmojiDrawable(
         resources: Resources,
         codePoints: IntArray,
-        standalone: Boolean = false
+        standalone: Boolean
     ): BitmapDrawable? {
         val text = buildString {
-            for (codePoint in codePoints) {
-                if (Character.isValidCodePoint(codePoint) &&
-                    codePoint !in 0xD800..0xDFFF
-                ) appendCodePoint(codePoint)
+            for (cp in codePoints) {
+                if (Character.isValidCodePoint(cp) && cp !in 0xD800..0xDFFF) appendCodePoint(cp)
             }
         }
         if (text.isEmpty()) return null
 
-        // The standalone message view needs a larger raster than picker icons.
         val size = if (standalone) 512 else 256
         val bitmap = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
-        val canvas = Canvas(bitmap)
-        val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG)
-        // Use the system typeface so Android selects its color emoji font.
-        paint.typeface = Typeface.create("sans-serif", Typeface.NORMAL)
-        // Fit wide joined sequences inside the raster without clipping.
-        paint.textAlign = Paint.Align.CENTER
-        var textSize = size * 0.98f
-        paint.textSize = textSize
-        val maxWidth = size * 0.96f
-        val measuredWidth = paint.measureText(text)
-        if (measuredWidth > maxWidth && measuredWidth > 0f) {
-            textSize *= maxWidth / measuredWidth
-            paint.textSize = textSize
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
+            typeface = Typeface.create("sans-serif", Typeface.NORMAL)
+            textAlign = Paint.Align.CENTER
+            textSize = size * 0.98f
         }
-        val metrics = paint.fontMetrics
-        val baseline = size / 2f - (metrics.ascent + metrics.descent) / 2f
-        canvas.drawText(text, size / 2f, baseline, paint)
+        val maxWidth = size * 0.96f
+        val measured = paint.measureText(text)
+        if (measured > maxWidth && measured > 0f) paint.textSize *= maxWidth / measured
+        val fm = paint.fontMetrics
+        Canvas(bitmap).drawText(text, size / 2f, size / 2f - (fm.ascent + fm.descent) / 2f, paint)
 
-        // Remove transparent margins before returning the drawable.
+        // transparente Ränder abschneiden
         val pixels = IntArray(size * size)
         bitmap.getPixels(pixels, 0, size, 0, 0, size, size)
         var left = size
@@ -281,14 +325,13 @@ class Hook : IXposedHookLoadPackage {
         val cropped = Bitmap.createBitmap(bitmap, left, top, right - left + 1, bottom - top + 1)
         if (cropped !== bitmap) bitmap.recycle()
 
-        // WhatsApp uses square drawable bounds; keep the source square too.
+        // WhatsApp erwartet quadratische Bounds
         val side = maxOf(cropped.width, cropped.height)
         val square = Bitmap.createBitmap(side, side, Bitmap.Config.ARGB_8888)
-        val squareCanvas = Canvas(square)
-        squareCanvas.drawBitmap(
+        Canvas(square).drawBitmap(
             cropped,
-            ((side - cropped.width) / 2f),
-            ((side - cropped.height) / 2f),
+            (side - cropped.width) / 2f,
+            (side - cropped.height) / 2f,
             null
         )
         cropped.recycle()

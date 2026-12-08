@@ -35,15 +35,23 @@ Sign the APK with your own keystore before installing it.
 
 ## How does this work?
 
-The module targets the WhatsApp build whose obfuscated classes are currently configured in `Hook.kt`. WhatsApp updates may rename those classes.
-I'll update this in case it breaks.
+The module finds WhatsApp's emoji classes at runtime instead of relying on fixed obfuscated names.
+On the first start after a WhatsApp update it scans the APK once with [DexKit](https://github.com/LuckyPray/DexKit) (about a second) and caches the result, so later starts are instant.
+
+If a WhatsApp update changes its internals so much that this stops working, the module logs which anchor broke instead of silently doing nothing:
+
+```bash
+adb logcat -d | grep BlobmojiWA
+```
+
+If it breaks, please open an issue with that log and your WhatsApp version.
 
 
 ## Tested on: 
 - Google Pixel 10 (Unlocked Bootloader)
 - Android 17 (CP4A.261105.040.A)
 - Magisk 31.1
-- Whatsapp 2.26.44.90 (At the time newest version)
+- Whatsapp 2.26.47.82 (At the time newest version)
 
 ## Showcase:
 
